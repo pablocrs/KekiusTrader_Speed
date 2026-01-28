@@ -65,6 +65,7 @@ class SpeedEngine:
             # Subscribe via Solana Client
             await self.solana_client.subscribe_to_token(mint)
             self.subscribed_mints.add(mint)
+            self.solana_client.subscribed_mints.add(mint)
             
             logger.info(f"✅ Subscribed to mint: {mint[:10]}...")
             return {"status": "subscribed", "mint": mint}
@@ -86,11 +87,11 @@ class SpeedEngine:
             if mint not in self.subscribed_mints:
                 return {"status": "not_subscribed", "mint": mint}
             
-            # TODO: Implement unsubscribe in SolanaClient if needed
-            self.subscribed_mints.discard(mint)
-            
-            logger.info(f"Unsubscribed from mint: {mint[:10]}...")
-            return {"status": "unsubscribed", "mint": mint}
+            result = await self.solana_client.unsubscribe_from_mint(mint)
+            if result.get("status") in {"unsubscribed", "partial"}:
+                self.subscribed_mints.discard(mint)
+            logger.info(f"Unsubscribe result for {mint[:10]}...: {result}")
+            return result
         except Exception as e:
             logger.error(f"Error unsubscribing from mint {mint[:10]}...: {e}")
             return {"status": "error", "mint": mint, "error": str(e)}

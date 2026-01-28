@@ -21,8 +21,10 @@ class SolanaClient:
         self.connection = None
         self.running = False
         self.subscription_ids: Dict[str, int] = {}  # pool_address -> subscription_id
+        self.pending_subscriptions: Dict[int, str] = {}  # request_id -> pool_address
         self.pool_info: Dict[str, PoolInfo] = {}  # pool_address -> PoolInfo
         self.pool_to_mint: Dict[str, str] = {}  # pool_address -> mint (for tracking which mint a pool belongs to)
+        self.subscribed_mints: Set[str] = set()  # Track active mint subscriptions
         self.pool_discovery = None
         self.price_calculator = PriceCalculator()
         self.request_id = 0
@@ -51,6 +53,10 @@ class SolanaClient:
             mint: Token mint address
         """
         try:
+            if mint in self.subscribed_mints:
+                logger.info(f"Mint {mint[:10]}... already subscribed in Solana client")
+                return
+
             # Discover pools for this token
             logger.info(f"🔍 Discovering pools for {mint[:10]}...")
             pools = await self.pool_discovery.find_pools(mint)
@@ -60,6 +66,7 @@ class SolanaClient:
                 return
             
             logger.info(f"Found {len(pools)} pools for {mint[:10]}...")
+            self.subscribed_mints.add(mint)
             
             # Subscribe to each pool and track mint association
             for pool in pools:
@@ -102,6 +109,8 @@ class SolanaClient:
             }
             
             await self.connection.send(json.dumps(payload))
+            # Map request_id to pool so we can later tie subscription confirmations back
+            self.pending_subscriptions[self.request_id] = pool.pool_address
             
             # Store pool info and track mint association
             self.pool_info[pool.pool_address] = pool
@@ -139,9 +148,14 @@ class SolanaClient:
             if "result" in data and isinstance(data["result"], int):
                 subscription_id = data["result"]
                 request_id = data.get("id")
-                logger.debug(f"Subscription confirmed: ID {subscription_id} for request {request_id}")
-                # Store subscription ID - we'll need to map this back to pool address
-                # For now, we'll rely on pool_to_mint mapping
+                pool_address = None
+                if request_id and request_id in self.pending_subscriptions:
+                    pool_address = self.pending_subscriptions.pop(request_id)
+                    self.subscription_ids[pool_address] = subscription_id
+                if pool_address:
+                    logger.debug(f"Subscription confirmed: pool {pool_address[:10]}... -> ID {subscription_id}")
+                else:
+                    logger.debug(f"Subscription confirmed with ID {subscription_id} for request {request_id}")
                 return
 
             # Handle account notification
@@ -169,8 +183,23 @@ class SolanaClient:
             pool_address = None
             mint = None
             
-            # Try direct lookup by account address (most reliable)
-            if account_address in self.pool_to_mint:
+            # Try to determine by subscription ID from params
+            subscription_key = params.get("subscription")
+            subscription_id = None
+            if subscription_key is not None:
+                try:
+                    subscription_id = int(subscription_key)
+                except (TypeError, ValueError):
+                    subscription_id = None
+            if subscription_id is not None:
+                for pool_addr, sub_id in self.subscription_ids.items():
+                    if sub_id == subscription_id:
+                        pool_address = pool_addr
+                        mint = self.pool_to_mint.get(pool_addr)
+                        break
+            
+            # Try direct lookup by account address (fallback)
+            if not mint and account_address in self.pool_to_mint:
                 pool_address = account_address
                 mint = self.pool_to_mint[account_address]
             
@@ -239,6 +268,72 @@ class SolanaClient:
                 
         except Exception as e:
             logger.error(f"Error handling account update: {e}")
+    
+    def _cleanup_pool_state(self, pool_address: str):
+        """Remove all tracking for a pool"""
+        self.subscription_ids.pop(pool_address, None)
+        self.pool_info.pop(pool_address, None)
+        self.pool_to_mint.pop(pool_address, None)
+        # Drop any pending subscription requests for this pool
+        pending_to_remove = [req_id for req_id, addr in self.pending_subscriptions.items() if addr == pool_address]
+        for req_id in pending_to_remove:
+            self.pending_subscriptions.pop(req_id, None)
+
+    async def unsubscribe_from_mint(self, mint: str) -> dict:
+        """
+        Unsubscribe from all pools associated with a mint.
+        Sends accountUnsubscribe requests and cleans tracking state.
+        """
+        try:
+            if mint not in self.subscribed_mints:
+                return {"status": "not_subscribed", "mint": mint}
+            
+            if not self.connection:
+                logger.error("Cannot unsubscribe: No active WebSocket connection")
+                return {"status": "error", "mint": mint, "error": "no_connection"}
+            
+            # Find all pools linked to this mint
+            pools_for_mint = [pool for pool, mapped_mint in self.pool_to_mint.items() if mapped_mint == mint]
+            if not pools_for_mint:
+                logger.warning(f"Mint {mint[:10]}... tracked but no pools found during unsubscribe")
+                self.subscribed_mints.discard(mint)
+                return {"status": "unsubscribed", "mint": mint, "pools_removed": 0}
+            
+            errors = []
+            removed_count = 0
+            for pool_address in pools_for_mint:
+                sub_id = self.subscription_ids.get(pool_address)
+                try:
+                    if sub_id:
+                        self.request_id += 1
+                        payload = {
+                            "jsonrpc": "2.0",
+                            "id": self.request_id,
+                            "method": "accountUnsubscribe",
+                            "params": [sub_id]
+                        }
+                        await self.connection.send(json.dumps(payload))
+                        logger.info(f"📴 Unsubscribed from pool {pool_address[:10]}... (subscription {sub_id})")
+                    else:
+                        logger.warning(f"No subscription ID found for pool {pool_address[:10]}..., removing local state only")
+                except Exception as e:
+                    logger.error(f"Error unsubscribing pool {pool_address[:10]}...: {e}")
+                    errors.append({"pool": pool_address, "error": str(e)})
+                finally:
+                    self._cleanup_pool_state(pool_address)
+                    removed_count += 1
+            
+            self.subscribed_mints.discard(mint)
+            status = "unsubscribed" if not errors else "partial"
+            return {
+                "status": status,
+                "mint": mint,
+                "pools_removed": removed_count,
+                "errors": errors
+            }
+        except Exception as e:
+            logger.error(f"Error unsubscribing from mint {mint[:10]}...: {e}")
+            return {"status": "error", "mint": mint, "error": str(e)}
 
     async def stop(self):
         """Stop the client"""
